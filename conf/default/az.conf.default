@@ -161,3 +161,9 @@ pool_tag = <tag>
 
 # Initial virtual machine pool size for scale set. This should be a positive integer.
 initial_pool_size = 1
+
+# (Optional) Specify the machine's instance type if different from the global one
+# instance_type = <instance_type>
+
+# (Optional) Specify the number of cores (vCPUs) that a VM of the instance_type mentioned above uses.
+# instance_type_cores = 4

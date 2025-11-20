@@ -291,10 +291,17 @@ class Azure(Machinery):
                 raise CuckooCriticalError("Gallery image '%s' does not exist", scale_set_values.gallery_image_name)
 
             # Map the Image Reference to the VMSS
-            self.required_vmsss[scale_set_id]["platform"] = scale_set_values.platform.capitalize()
+            self.required_vmsss[scale_set_id]["platform"] = scale_set_values.platform.lower()
             self.required_vmsss[scale_set_id]["tag"] = scale_set_values.pool_tag
             self.required_vmsss[scale_set_id]["image"] = models.ImageReference(id=gallery_image.id)
             self.required_vmsss[scale_set_id]["initial_pool_size"] = int(scale_set_values.initial_pool_size)
+            instance_type = scale_set_values.get("instance_type") or self.options.az.instance_type
+            if not instance_type:
+                raise CuckooCriticalError("Missing 'instance_type' for scale set %s and no global default found.", scale_set_id)
+            self.required_vmsss[scale_set_id]["instance_type"] = instance_type
+            self.required_vmsss[scale_set_id]["cores"] = scale_set_values.get("instance_type_cores")
+            if self.required_vmsss[scale_set_id]["cores"] is not None:
+                self.required_vmsss[scale_set_id]["cores"] = int(self.required_vmsss[scale_set_id]["cores"])
 
         # All required VMSSs must have an image reference, tag and os
         for required_vmss_name, required_vmss_values in self.required_vmsss.items():
@@ -401,31 +408,37 @@ class Azure(Machinery):
         # Initialize the platform scaling state monitor
         is_platform_scaling.update({Azure.WINDOWS_PLATFORM: False, Azure.LINUX_PLATFORM: False})
 
-        # If we want to programmatically determine the number of cores for the sku
-        if self.options.az.find_number_of_cores_for_sku or self.options.az.instance_type_cores == 0:
+        # Collect all unique instance types we need to look up
+        instance_types_to_lookup = set()
+        for _, vals in self.required_vmsss.items():
+            if vals["cores"] is None or vals["cores"] == 0:
+                if self.options.az.find_number_of_cores_for_sku or self.options.az.instance_type_cores == 0 or vals["cores"] == 0:
+                    instance_types_to_lookup.add(vals["instance_type"])
+                else:
+                    vals["cpus"] = self.options.az.instance_type_cores
+            else:
+                vals["cpus"] = vals["cores"]
+
+        if instance_types_to_lookup:
             resource_skus = Azure._azure_api_call(
                 filter=f"location={self.options.az.region_name}",
                 operation=self.compute_client.resource_skus.list,
             )
-            resource_details = None
+            # Create a map of instance_type -> cpus
+            sku_cpus = {}
             for item in resource_skus:
                 if self.options.az.region_name.lower() not in [location.lower() for location in item.locations]:
                     continue
-                if item.name == self.options.az.instance_type:
-                    resource_details = item
-                    break
+                if item.name in instance_types_to_lookup:
+                    for capability in item.capabilities:
+                        if capability.name == "vCPUs":
+                            sku_cpus[item.name] = int(capability.value)
+                            break
 
-            if resource_details:
-                for capability in resource_details.capabilities:
-                    if capability.name == "vCPUs":
-                        self.instance_type_cpus = int(capability.value)
-                        break
-            else:
-                # TODO: Justify why 4 is a good default value
-                self.instance_type_cpus = 4
-        # Do not programmatically determine the number of cores for the sku
-        else:
-            self.instance_type_cpus = self.options.az.instance_type_cores
+            # Assign back to required_vmsss
+            for _, vals in self.required_vmsss.items():
+                if "cpus" not in vals:
+                    vals["cpus"] = sku_cpus.get(vals["instance_type"], 4)  # Default to 4 if not found. # TODO: Justify why 4 is a good default value
 
     def _insert_placeholder_machine(self, vmss_name, vmss_vals):
         """
@@ -970,7 +983,10 @@ class Azure(Machinery):
         vmss = models.VirtualMachineScaleSet(
             location=self.options.az.region_name,
             tags=Azure.AUTO_SCALE_CAPE_TAG,
-            sku=models.Sku(name=self.options.az.instance_type, capacity=self.required_vmsss[vmss_name]["initial_pool_size"]),
+            sku=models.Sku(
+                name=self.required_vmsss[vmss_name]["instance_type"],
+                capacity=self.required_vmsss[vmss_name]["initial_pool_size"],
+            ),
             upgrade_policy=models.UpgradePolicy(mode="Automatic"),
             virtual_machine_profile=vmss_vm_profile,
             overprovision=False,
@@ -1133,20 +1149,21 @@ class Azure(Machinery):
                 usage = next((item for item in usages if item.name.value == usage_to_look_for), None)
 
                 if usage:
-                    number_of_new_cpus_required = self.instance_type_cpus * (
+                    number_of_new_cpus_required = self.required_vmsss[vmss_name]["cpus"] * (
                         number_of_relevant_machines_required - number_of_machines
                     )
                     number_of_new_cpus_available = (
                         int(usage.limit)
                         - usage.current_value
-                        - int(self.instance_type_cpus * int(self.options.az.quota_machine_exclusion))
+                        - int(self.required_vmsss[vmss_name]["cpus"] * int(self.options.az.quota_machine_exclusion))
                     )
                     if number_of_new_cpus_available < 0:
                         number_of_relevant_machines_required = machine_pools[vmss_name]["size"]
                     elif number_of_new_cpus_required > number_of_new_cpus_available:
                         old_number_of_relevant_machines_required = number_of_relevant_machines_required
                         number_of_relevant_machines_required = (
-                            number_of_relevant_machines + number_of_new_cpus_available / self.instance_type_cpus
+                            number_of_relevant_machines
+                            + number_of_new_cpus_available / self.required_vmsss[vmss_name]["cpus"]
                         )
                         log.debug(
                             "Quota could be exceeded with projected number of machines (%s). Setting new limit to %s", str(old_number_of_relevant_machines_required), str(number_of_relevant_machines_required)
